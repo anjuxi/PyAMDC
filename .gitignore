@@ -1,0 +1,22 @@
+# Python 缓存与字节码。
+__pycache__/
+*.py[cod]
+
+# 虚拟环境。
+.venv/
+venv/
+env/
+
+# 打包与构建产物。
+build/
+dist/
+*.egg-info/
+
+# 编辑器与系统临时文件。
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# 本地调试脚本与输出。
+*.log
