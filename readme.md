@@ -42,6 +42,14 @@ PyAMDC/
 
 [PyAMDC_tutorial.md](PyAMDC_tutorial.md) is the full walkthrough — quick start, complete API reference with examples, kernel conventions, timing, error diagnosis, and the C++-to-Python mapping table.
 
+## Installation
+
+```powershell
+pip install pyamdc
+```
+
+Requires Windows 10/11 64-bit, Python 3.9 or newer, and an AMD driver that ships the OpenCL runtime. No third-party packages are pulled in.
+
 ## Quick start
 
 ```python
@@ -70,7 +78,7 @@ with GpuContext().F_初始化(0) as gpu:
     print(result[0])  # 4.5
 ```
 
-Save it as `saxpy_demo.py` next to the `pyamdc` package and run it:
+Save it as `saxpy_demo.py` and run it:
 
 ```powershell
 python saxpy_demo.py

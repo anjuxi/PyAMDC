@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyamdc"
+version = "0.1.1"
+description = "用标准库 ctypes 直接调用 AMD 显卡的 OpenCL 运行时，无需 pyopencl、numpy 或厂商 SDK。"
+readme = { file = "readme.md", content-type = "text/markdown" }
+requires-python = ">=3.9"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "谙弆悕博士（Ailan Anjuxi）", email = "anjuxi.ME@outlook.com" },
+]
+keywords = ["opencl", "amd", "gpu", "ctypes", "amdc", "radeon", "gpgpu"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: System :: Hardware",
+]
+
+[project.urls]
+Homepage = "https://github.com/anjuxi/PyAMDC"
+Repository = "https://github.com/anjuxi/PyAMDC"
+Documentation = "https://github.com/anjuxi/PyAMDC/blob/main/PyAMDC_tutorial.md"
+
+[tool.setuptools]
+packages = ["pyamdc"]

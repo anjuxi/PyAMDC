@@ -42,6 +42,14 @@ PyAMDC/
 
 完整教程见 [PyAMDC_tutorial.md](PyAMDC_tutorial.md)：快速上手、全部对外接口的说明与示例、内核约定、计时方法、出错排查，以及 C++ 接口到 Python 的对照表。
 
+## 安装
+
+```powershell
+pip install pyamdc
+```
+
+要求 Windows 10/11 64 位、Python 3.9 及以上，显卡驱动自带 OpenCL 运行时。不拉取任何第三方包。
+
 ## 快速开始
 
 ```python
@@ -70,7 +78,7 @@ with GpuContext().F_初始化(0) as gpu:
     print(result[0])  # 4.5
 ```
 
-保存为 `saxpy_demo.py`，放在 `pyamdc` 包旁边运行：
+保存为 `saxpy_demo.py` 运行：
 
 ```powershell
 python saxpy_demo.py
