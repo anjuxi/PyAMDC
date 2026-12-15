@@ -1,17 +1,15 @@
-"""PyAMDC：用 Python 调用 AMD 显卡做计算，接口与 C++ 版 AMDC 一一对应。
-
-最小用法：
+"""PyAMDC: call AMD GPUs from plain Python.
 
     from pyamdc import GpuContext, BASIC_KERNELS
 
-    with GpuContext().F_初始化(0) as gpu:
-        program = gpu.F_编译(BASIC_KERNELS)
-        kernel = gpu.F_取内核(program, "saxpy")
-        dev_x = gpu.F_分配显存(n * 4)
-        gpu.F_上传(dev_x, x.tobytes())
-        gpu.F_设置参数(kernel, 0, dev_x)
-        gpu.F_启动(kernel, n, 256)
-        gpu.F_同步()
+    with GpuContext().init(0) as gpu:
+        program = gpu.build(BASIC_KERNELS)
+        kernel = gpu.get_kernel(program, "saxpy")
+        dev_x = gpu.alloc_buffer(n * 4)
+        gpu.upload(dev_x, x.tobytes())
+        gpu.set_arg(kernel, 0, dev_x)
+        gpu.launch(kernel, n, 256)
+        gpu.synchronize()
 """
 
 from .gpu import (
@@ -20,19 +18,22 @@ from .gpu import (
     GpuInfo,
     GpuKernel,
     GpuProgram,
-    F_格式化字节,
-    F_格式化数量,
+    format_bytes,
+    format_count,
 )
-from .kernels import BASIC_KERNELS
+from .kernels import AI_KERNELS, BASIC_KERNELS
 from .runtime import (
     CL_MEM_READ_ONLY,
     CL_MEM_READ_WRITE,
     CL_MEM_WRITE_ONLY,
-    F_加载运行库,
-    F_检查,
-    F_错误说明,
-    编译错误,
-    显卡错误,
+    load_runtime,
+    check,
+    error_text,
+    ArgumentError,
+    ReleasedError,
+    DeviceUnavailableError,
+    BuildError,
+    GpuError,
 )
 
 __all__ = [
@@ -41,14 +42,18 @@ __all__ = [
     "GpuProgram",
     "GpuKernel",
     "GpuInfo",
-    "F_格式化字节",
-    "F_格式化数量",
+    "format_bytes",
+    "format_count",
     "BASIC_KERNELS",
-    "显卡错误",
-    "编译错误",
-    "F_错误说明",
-    "F_检查",
-    "F_加载运行库",
+    "AI_KERNELS",
+    "GpuError",
+    "BuildError",
+    "ArgumentError",
+    "ReleasedError",
+    "DeviceUnavailableError",
+    "error_text",
+    "check",
+    "load_runtime",
     "CL_MEM_READ_WRITE",
     "CL_MEM_READ_ONLY",
     "CL_MEM_WRITE_ONLY",

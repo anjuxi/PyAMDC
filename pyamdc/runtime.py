@@ -1,14 +1,15 @@
-"""OpenCL 运行时接入层：用 ctypes 直接绑定 OpenCL.dll，不依赖 pyopencl，也不需要安装 SDK。
+"""OpenCL binding layer: loads the runtime, declares prototypes, translates error codes.
 
-这一层的职责和 C++ 版 AMDC 的 cl_runtime 一致：加载动态库、声明函数原型、翻译错误码。
+No pyopencl or installed SDK is required.
 """
 
 from __future__ import annotations
 
 import ctypes
 import os
+import threading
 
-# ---- 返回值 ----
+# Return codes
 CL_SUCCESS = 0
 CL_DEVICE_NOT_FOUND = -1
 CL_MEM_OBJECT_ALLOCATION_FAILURE = -4
@@ -29,7 +30,7 @@ CL_INVALID_ARG_INDEX = -49
 CL_INVALID_ARG_VALUE = -50
 CL_INVALID_ARG_SIZE = -51
 
-# ---- 设备类型与查询项，只列出本库用到的那部分 ----
+# Device types and query parameters used by this library
 CL_DEVICE_TYPE_GPU = 1 << 2
 CL_DEVICE_TYPE_ALL = 0xFFFFFFFF
 
@@ -52,13 +53,13 @@ CL_DEVICE_LOCAL_MEM_SIZE = 0x1023
 CL_DEVICE_HOST_UNIFIED_MEMORY = 0x1035
 CL_DEVICE_DOUBLE_FP_CONFIG = 0x1032
 
-# ---- 内存对象标志 ----
+# Memory object flags
 CL_MEM_READ_WRITE = 1 << 0
 CL_MEM_WRITE_ONLY = 1 << 1
 CL_MEM_READ_ONLY = 1 << 2
 CL_MEM_COPY_HOST_PTR = 1 << 5
 
-# ---- 程序与内核查询项 ----
+# Program and kernel query parameters
 CL_PROGRAM_BUILD_LOG = 0x1183
 CL_KERNEL_WORK_GROUP_SIZE = 0x11B0
 CL_KERNEL_NUM_ARGS = 0x1191
@@ -66,39 +67,43 @@ CL_TRUE = 1
 CL_FALSE = 0
 
 _ERROR_TEXT = {
-    0: "成功",
-    -1: "找不到设备",
-    -4: "显存分配失败",
-    -5: "设备资源不足",
-    -6: "主机内存不足",
-    -11: "内核编译失败",
-    -30: "参数取值非法",
-    -32: "平台无效",
-    -33: "设备无效",
-    -34: "上下文无效",
-    -38: "内存对象无效",
-    -42: "程序二进制无效",
-    -43: "编译选项非法",
-    -44: "程序无效",
-    -46: "内核函数名不存在",
-    -48: "内核无效",
-    -49: "参数序号越界",
-    -50: "参数值非法",
-    -51: "参数大小不匹配",
+    0: "success",
+    -1: "device not found",
+    -4: "device memory allocation failed",
+    -5: "out of device resources",
+    -6: "out of host memory",
+    -11: "kernel build failed",
+    -30: "invalid argument value",
+    -32: "invalid platform",
+    -33: "invalid device",
+    -34: "invalid context",
+    -38: "invalid memory object",
+    -42: "invalid program binary",
+    -43: "invalid build options",
+    -44: "invalid program",
+    -46: "kernel function name does not exist",
+    -48: "invalid kernel",
+    -49: "argument index out of range",
+    -50: "invalid argument value",
+    -51: "argument size mismatch",
 }
 
 
-class 显卡错误(RuntimeError):
-    """OpenCL 调用失败：带上错误码、中文原因和出错的调用点，便于定位。"""
+class GpuError(RuntimeError):
+    """A failed OpenCL call, carrying the code, reason and call site."""
 
     def __init__(self, code: int, what: str):
         self.code = code
         self.what = what
-        super().__init__(f"[OpenCL 错误] {what}：{F_错误说明(code)}（错误码 {code}）")
+        if code == CL_SUCCESS:
+            # Message-only form, reused by argument and lifecycle errors.
+            super().__init__(what)
+        else:
+            super().__init__(f"[OpenCL error] {what}: {error_text(code)} (code {code})")
 
 
-class 编译错误(显卡错误):
-    """内核编译失败：除错误码外还带上驱动返回的编译日志。"""
+class BuildError(GpuError):
+    """A kernel build failure, with the driver's compiler log attached."""
 
     def __init__(self, code: int, what: str, log: str):
         self.log = log
@@ -106,49 +111,82 @@ class 编译错误(显卡错误):
         self.args = (f"{self.args[0]}\n{log}",)
 
 
-def F_错误说明(code: int) -> str:
-    """把错误码翻成可读文字，未收录的码原样报告。"""
-    return _ERROR_TEXT.get(code, "未知错误")
+class ArgumentError(GpuError, ValueError):
+    """A Python-side argument violation; also a ValueError for ergonomic handling."""
+
+    def __init__(self, what: str):
+        super().__init__(CL_SUCCESS, what)
 
 
-def F_检查(code: int, what: str) -> None:
-    """检查返回值，失败时抛显卡错误，避免错误码一路传到业务代码里。"""
+class ReleasedError(GpuError, ValueError):
+    """Access to a released resource; also a ValueError."""
+
+    def __init__(self, what: str):
+        super().__init__(CL_SUCCESS, what)
+
+
+class DeviceUnavailableError(GpuError):
+    """The context is not ready or initialization failed; keeps the driver code."""
+
+    def __init__(self, code: int, what: str):
+        super().__init__(code, what)
+
+
+def error_text(code: int) -> str:
+    """Translate an error code to readable text; unknown codes are reported verbatim."""
+    return _ERROR_TEXT.get(code, "unknown error")
+
+
+def check(code: int, what: str, error_type: type = GpuError) -> None:
+    """Raise on a non-zero return code.
+
+    ``error_type`` must be constructible as ``(code, what)``; it changes the
+    exception class only, not the meaning of the code or call site.
+    """
     if code != CL_SUCCESS:
-        raise 显卡错误(code, what)
+        raise error_type(code, what)
 
 
 class _Runtime:
-    """函数指针表：加载成功后所有调用都走这里的属性。"""
+    """Function pointer table; all calls go through its attributes after loading."""
 
     def __init__(self) -> None:
         self.dll = None
         self.loaded = False
+        self._lock = threading.Lock()
 
     def load(self, preferred: str | None = None) -> None:
-        """加载 OpenCL 动态库并声明函数原型，失败时抛 RuntimeError 说明尝试过哪些名字。"""
+        """Load the OpenCL library and bind prototypes.
+
+        Uses double-checked locking so concurrent callers bind once on success;
+        on failure the lock is released and ``loaded`` stays False for a retry.
+        """
         if self.loaded:
             return
-        if preferred is not None:
-            names = [preferred]
-        elif os.name == "nt":
-            names = ["OpenCL.dll", "amdocl64.dll"]
-        else:
-            names = ["libOpenCL.so.1", "libOpenCL.so"]
-        problems: list[str] = []
-        for name in names:
-            try:
-                lib = ctypes.WinDLL(name) if os.name == "nt" else ctypes.CDLL(name)
-            except OSError as exc:
-                problems.append(f"{name}（{exc}）")
-                continue
-            self._bind(lib)
-            self.dll = lib
-            self.loaded = True
-            return
-        raise RuntimeError("加载 OpenCL 运行库失败，已尝试：" + "、".join(problems))
+        with self._lock:
+            if self.loaded:
+                return
+            if preferred is not None:
+                names = [preferred]
+            elif os.name == "nt":
+                names = ["OpenCL.dll", "amdocl64.dll"]
+            else:
+                names = ["libOpenCL.so.1", "libOpenCL.so"]
+            problems: list[str] = []
+            for name in names:
+                try:
+                    lib = ctypes.WinDLL(name) if os.name == "nt" else ctypes.CDLL(name)
+                except OSError as exc:
+                    problems.append(f"{name} ({exc})")
+                    continue
+                self._bind(lib)
+                self.dll = lib
+                self.loaded = True
+                return
+            raise RuntimeError("failed to load the OpenCL runtime; tried: " + ", ".join(problems))
 
     def _bind(self, lib) -> None:
-        """逐个声明本库用到的函数原型，参数类型写全才不会在 64 位下截断指针。"""
+        """Declare prototypes with full types so 64-bit pointers are never truncated."""
         vp = ctypes.c_void_p
         ci = ctypes.c_int32
         cu = ctypes.c_uint32
@@ -156,7 +194,12 @@ class _Runtime:
         sz = ctypes.c_size_t
 
         def fn(name, restype, argtypes):
-            handle = getattr(lib, name)
+            try:
+                handle = getattr(lib, name)
+            except AttributeError as exc:
+                raise RuntimeError(
+                    f"the OpenCL runtime is missing required function {name}"
+                ) from exc
             handle.restype = restype
             handle.argtypes = argtypes
             setattr(self, name, handle)
@@ -178,6 +221,7 @@ class _Runtime:
         fn("clEnqueueWriteBuffer", ci, [vp, vp, cu, sz, sz, vp, cu, vp, vp])
         fn("clEnqueueReadBuffer", ci, [vp, vp, cu, sz, sz, vp, cu, vp, vp])
         fn("clEnqueueCopyBuffer", ci, [vp, vp, vp, sz, sz, sz, cu, vp, vp])
+        fn("clEnqueueFillBuffer", ci, [vp, vp, vp, sz, sz, sz, cu, vp, vp])
         fn("clEnqueueNDRangeKernel", ci, [vp, vp, cu, ctypes.POINTER(sz), ctypes.POINTER(sz),
                                           ctypes.POINTER(sz), cu, vp, vp])
         fn("clFinish", ci, [vp])
@@ -189,10 +233,10 @@ class _Runtime:
         fn("clGetKernelWorkGroupInfo", ci, [vp, vp, cu, sz, vp, ctypes.POINTER(sz)])
 
 
-# 全局唯一的运行时表，F_加载运行库 成功后即可使用 cl.clGetPlatformIDs(...)。
+# The single runtime table; after load_runtime() succeeds, call cl.<fn>(...).
 cl = _Runtime()
 
 
-def F_加载运行库(preferred: str | None = None) -> None:
-    """加载 OpenCL 运行库，参数为空时按默认顺序尝试；失败抛 RuntimeError。"""
+def load_runtime(preferred: str | None = None) -> None:
+    """Load the OpenCL runtime, trying defaults when preferred is None."""
     cl.load(preferred)

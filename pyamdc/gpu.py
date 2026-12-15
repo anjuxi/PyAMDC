@@ -1,19 +1,21 @@
-"""GPU 上下文封装：设备枚举、上下文与队列、程序编译、缓冲区、内核启动。
+"""Device context, buffers, programs and kernels built on the OpenCL binding.
 
-对外只暴露 GpuContext 和四个资源对象，调用方拿不到 ctypes 细节也能完成一次完整的 GPU 计算。
-内部对能在接口层挡掉的错误一律直接抛异常，挡不掉的（内核签名、字节数）在文档里写明责任。
+Everything goes through ``rt.cl.<fn>`` at call time, so tests can swap the whole
+function table with ``patch.object(rt, "cl", FakeCL)`` and run without a GPU.
 """
 
 from __future__ import annotations
 
 import ctypes
+import time
+import weakref
 from dataclasses import dataclass
 
 from . import runtime as rt
 
 
-def F_格式化字节(value: int) -> str:
-    """字节数转易读容量，例如 6.22 GB。"""
+def format_bytes(value: int) -> str:
+    """Render a byte count as a readable size, e.g. ``6.22 GB``."""
     if value >= 1 << 30:
         return f"{value / float(1 << 30):.2f} GB"
     if value >= 1 << 20:
@@ -23,40 +25,40 @@ def F_格式化字节(value: int) -> str:
     return f"{value} B"
 
 
-def F_格式化数量(value: int) -> str:
-    """整数加千位分隔符，例如 16,777,216。"""
+def format_count(value: int) -> str:
+    """Group an integer with thousands separators."""
     return f"{value:,}"
 
 
 @dataclass
 class GpuInfo:
-    """设备关键信息，只读快照。"""
+    """Read-only snapshot of device properties."""
 
-    平台名: str = ""
-    平台厂商: str = ""
-    平台版本: str = ""
-    设备名: str = ""
-    设备厂商: str = ""
-    设备版本: str = ""
-    驱动版本: str = ""
-    OpenCL_C版本: str = ""
-    扩展列表: str = ""
-    计算单元数: int = 0
-    最高频率: int = 0
-    最大工作组: int = 0
-    全局内存: int = 0
-    本地内存: int = 0
-    最大分配: int = 0
-    共享内存: bool = False
-    支持双精度: bool = False
+    platform_name: str = ""
+    platform_vendor: str = ""
+    platform_version: str = ""
+    device_name: str = ""
+    device_vendor: str = ""
+    device_version: str = ""
+    driver_version: str = ""
+    opencl_c_version: str = ""
+    extensions: str = ""
+    compute_units: int = 0
+    max_clock: int = 0
+    max_work_group: int = 0
+    global_memory: int = 0
+    local_memory: int = 0
+    max_allocation: int = 0
+    unified_memory: bool = False
+    fp64: bool = False
 
 
 def _query_bytes(handle, param: int, query) -> bytes:
-    """先查长度再取内容，字符串类查询都走这里。"""
+    """Query a string property: fetch its length first, then its bytes."""
     size = ctypes.c_size_t(0)
-    rt.F_检查(query(handle, param, 0, None, ctypes.byref(size)), "查询属性长度")
+    rt.check(query(handle, param, 0, None, ctypes.byref(size)), "query property size")
     buffer = ctypes.create_string_buffer(size.value)
-    rt.F_检查(query(handle, param, size.value, buffer, ctypes.byref(size)), "查询属性内容")
+    rt.check(query(handle, param, size.value, buffer, ctypes.byref(size)), "query property value")
     return buffer.raw[: size.value].rstrip(b"\x00")
 
 
@@ -66,98 +68,107 @@ def _query_string(handle, param: int, query) -> str:
 
 def _query_uint(handle, param: int, query) -> int:
     value = ctypes.c_uint32(0)
-    rt.F_检查(query(handle, param, 4, ctypes.byref(value), None), "查询设备信息")
+    rt.check(query(handle, param, 4, ctypes.byref(value), None), "query device info")
     return int(value.value)
 
 
 def _query_ulong(handle, param: int, query) -> int:
     value = ctypes.c_uint64(0)
-    rt.F_检查(query(handle, param, 8, ctypes.byref(value), None), "查询设备信息")
+    rt.check(query(handle, param, 8, ctypes.byref(value), None), "query device info")
     return int(value.value)
 
 
 def _query_size(handle, param: int, query) -> int:
-    """size_t 类查询项，64 位下必须是八字节，用四字节读会被驱动判为参数非法。"""
+    """size_t properties are eight bytes on 64-bit; a four-byte read is rejected."""
     value = ctypes.c_size_t(0)
-    rt.F_检查(query(handle, param, ctypes.sizeof(value), ctypes.byref(value), None), "查询设备信息")
+    rt.check(query(handle, param, ctypes.sizeof(value), ctypes.byref(value), None), "query device info")
     return int(value.value)
 
 
 def _is_amd_platform(platform: int) -> bool:
-    """判断平台是否属于 AMD：本项目只做 AMD 显卡加速，别家平台一律跳过。"""
-    vendor = _query_string(platform, rt.CL_PLATFORM_VENDOR, rt.cl.clGetPlatformInfo)
-    name = _query_string(platform, rt.CL_PLATFORM_NAME, rt.cl.clGetPlatformInfo)
-    for text in (vendor, name):
-        if "AMD" in text or "Advanced Micro Devices" in text:
-            return True
-    return False
+    """Keep only AMD platforms; this library targets AMD GPUs exclusively."""
+    vendor = _query_string(platform, rt.CL_PLATFORM_VENDOR, rt.cl.clGetPlatformInfo).lower()
+    name = _query_string(platform, rt.CL_PLATFORM_NAME, rt.cl.clGetPlatformInfo).lower()
+    return any("amd" in text or "advanced micro devices" in text for text in (vendor, name))
 
 
 class GpuBuffer:
-    """显存缓冲区：出了作用域或被释放时自动回收，不允许重复释放。"""
+    """A device memory buffer, released deterministically and at most once."""
 
     def __init__(self, mem: int, bytes_: int, owner: "GpuContext"):
         self._mem = mem
         self._bytes = bytes_
         self._owner = owner
         self._closed = False
+        owner._track(self)
 
-    def F_句柄(self) -> int:
-        """原生 cl_mem 句柄，只在需要调用底层函数时用。"""
+    def handle(self) -> int:
+        """Raw cl_mem handle, for direct calls into the binding layer."""
+        self._require_open("get buffer handle")
         return self._mem
 
-    def F_字节数(self) -> int:
-        """分配时申请的容量，单位是字节。"""
+    def nbytes(self) -> int:
+        """Allocated capacity in bytes."""
         return self._bytes
 
-    def F_释放(self) -> None:
-        """释放显存，重复调用无副作用。"""
+    def release(self) -> None:
+        """Free the buffer; repeated calls are harmless."""
         if not self._closed and self._mem:
-            rt.cl.clReleaseMemObject(self._mem)
+            handle = self._mem
+            rt.check(rt.cl.clReleaseMemObject(handle), "clReleaseMemObject")
             self._closed = True
             self._mem = 0
 
-    def F_已释放(self) -> bool:
-        """缓冲区是否已经释放。"""
+    def is_released(self) -> bool:
         return self._closed
 
     def _require_open(self, what: str) -> None:
         if self._closed:
-            raise ValueError(f"{what}：缓冲区已经释放，不能再使用。")
+            raise rt.ReleasedError(f"{what}: buffer has been released and cannot be used.")
 
     def __enter__(self) -> "GpuBuffer":
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        self.F_释放()
+        self.release()
 
     def __del__(self) -> None:
         try:
-            self.F_释放()
+            self.release()
         except Exception:
             pass
 
     def __repr__(self) -> str:
-        state = "已释放" if self._closed else "有效"
-        return f"GpuBuffer({F_格式化字节(self._bytes)}, {state})"
+        state = "released" if self._closed else "live"
+        return f"GpuBuffer({format_bytes(self._bytes)}, {state})"
 
 
 class GpuProgram:
-    """编译后的程序，一个程序里可以有多个内核函数。"""
+    """A built program, which may hold several kernel functions."""
 
     def __init__(self, prog: int, owner: "GpuContext"):
         self._prog = prog
         self._owner = owner
         self._closed = False
+        owner._track(self)
 
-    def F_句柄(self) -> int:
-        """原生 cl_program 句柄。"""
+    def handle(self) -> int:
+        """Raw cl_program handle."""
+        self._require_open("get program handle")
         return self._prog
 
-    def F_释放(self) -> None:
-        """释放程序，重复调用无副作用。"""
+    def is_released(self) -> bool:
+        return self._closed
+
+    def _require_open(self, what: str) -> None:
+        """Reject access to a released program before a stale handle reaches the driver."""
+        if self._closed:
+            raise rt.ReleasedError(f"{what}: program has been released and cannot be used.")
+
+    def release(self) -> None:
         if not self._closed and self._prog:
-            rt.cl.clReleaseProgram(self._prog)
+            handle = self._prog
+            rt.check(rt.cl.clReleaseProgram(handle), "clReleaseProgram")
             self._closed = True
             self._prog = 0
 
@@ -165,35 +176,49 @@ class GpuProgram:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        self.F_释放()
+        self.release()
 
     def __del__(self) -> None:
         try:
-            self.F_释放()
+            self.release()
         except Exception:
             pass
 
 
 class GpuKernel:
-    """内核对象，持有可启动的函数句柄。"""
+    """An executable kernel; its argument count is cached at construction."""
 
-    def __init__(self, kern: int, owner: "GpuContext"):
+    def __init__(self, kern: int, owner: "GpuContext", arg_count: int | None = None):
         self._kern = kern
         self._owner = owner
         self._closed = False
+        owner._track(self)
+        if arg_count is None:
+            self._arg_count = _query_uint(kern, rt.CL_KERNEL_NUM_ARGS, rt.cl.clGetKernelInfo)
+        else:
+            self._arg_count = int(arg_count)
 
-    def F_句柄(self) -> int:
-        """原生 cl_kernel 句柄。"""
+    def handle(self) -> int:
+        """Raw cl_kernel handle."""
+        self._require_open("get kernel handle")
         return self._kern
 
-    def F_参数个数(self) -> int:
-        """内核声明的参数个数，用来在设参数时提前挡住越界。"""
-        return _query_uint(self._kern, rt.CL_KERNEL_NUM_ARGS, rt.cl.clGetKernelInfo)
+    def arg_count(self) -> int:
+        """Cached argument count, so hot-path argument setting never queries the driver."""
+        self._require_open("query kernel argument count")
+        return self._arg_count
 
-    def F_释放(self) -> None:
-        """释放内核，重复调用无副作用。"""
+    def is_released(self) -> bool:
+        return self._closed
+
+    def _require_open(self, what: str) -> None:
+        if self._closed:
+            raise rt.ReleasedError(f"{what}: kernel has been released and cannot be used.")
+
+    def release(self) -> None:
         if not self._closed and self._kern:
-            rt.cl.clReleaseKernel(self._kern)
+            handle = self._kern
+            rt.check(rt.cl.clReleaseKernel(handle), "clReleaseKernel")
             self._closed = True
             self._kern = 0
 
@@ -201,17 +226,51 @@ class GpuKernel:
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        self.F_释放()
+        self.release()
 
     def __del__(self) -> None:
         try:
-            self.F_释放()
+            self.release()
         except Exception:
             pass
 
 
+def _check_object(buf: GpuBuffer, what: str) -> None:
+    """Reject non-buffer inputs first, then check the release state."""
+    if not isinstance(buf, GpuBuffer):
+        raise TypeError(f"{what}: expected GpuBuffer, got {type(buf).__name__}.")
+    buf._require_open(what)
+
+
+def _check_range(buf: GpuBuffer, offset: int, size: int, what: str) -> bool:
+    """Validate ``[offset, offset + size)`` against a buffer's capacity.
+
+    A zero size is a valid no-op; the caller skips the driver call in that case.
+    """
+    if not isinstance(buf, GpuBuffer):
+        raise TypeError(f"{what}: expected GpuBuffer, got {type(buf).__name__}.")
+    if isinstance(offset, bool) or not isinstance(offset, int):
+        raise rt.ArgumentError(f"{what}: offset must be an int, got {type(offset).__name__}.")
+    if isinstance(size, bool) or not isinstance(size, int):
+        raise rt.ArgumentError(f"{what}: size must be an int, got {type(size).__name__}.")
+    if offset < 0 or size < 0:
+        raise rt.ArgumentError(f"{what}: offset={offset} and size={size} must be non-negative.")
+    capacity = buf.nbytes()
+    if offset + size > capacity:
+        raise rt.ArgumentError(
+            f"{what}: range [{offset}, {offset + size}) exceeds buffer capacity {capacity} bytes."
+        )
+    return True
+
+
+def _require_int(name: str, value) -> None:
+    """Reject bool and non-integers before a value reaches a size_t argument."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise rt.ArgumentError(f"{name} must be an int, got {type(value).__name__}.")
+
+
 class GpuContext:
-    """显卡计算上下文，一次 F_初始化 对应一块设备。"""
+    """One device context and its command queue; one ``init`` per device."""
 
     def __init__(self) -> None:
         self._platform = 0
@@ -220,62 +279,110 @@ class GpuContext:
         self._queue = 0
         self._info = GpuInfo()
         self._ready = False
+        self._resources: weakref.WeakSet = weakref.WeakSet()
 
-    # ---- 初始化与信息 ----
+    def _track(self, resource) -> None:
+        """Remember a resource so context release closes it before the context itself."""
+        self._resources.add(resource)
 
-    def F_初始化(self, device_index: int = 0) -> "GpuContext":
-        """初始化指定序号的设备，返回自身方便链式调用。"""
-        rt.F_加载运行库()
+    def init(self, device_index: int = 0) -> "GpuContext":
+        """Initialize transactionally: clean up first, roll back on any failure."""
+        if isinstance(device_index, bool) or not isinstance(device_index, int):
+            raise rt.ArgumentError(
+                f"device_index must be an int, got {type(device_index).__name__}."
+            )
+        rt.load_runtime()
+        self.release()
+
         platforms = [item for item in self._enumerate_platforms() if _is_amd_platform(item)]
         if not platforms:
-            raise RuntimeError("没有找到 AMD 的 OpenCL 平台，请确认显卡驱动正常。")
+            raise RuntimeError("No AMD OpenCL platform found; check that the GPU driver is installed.")
         devices: list[tuple[int, int]] = []
         for platform in platforms:
             for device in self._enumerate_devices(platform):
                 devices.append((platform, device))
         if not devices:
-            raise RuntimeError("AMD 平台上没有可用的显卡设备，请确认驱动正常。")
+            raise RuntimeError("No AMD GPU device is available; check that the driver is working.")
         if not 0 <= device_index < len(devices):
-            names = "；".join(f"[{i}]" for i in range(len(devices)))
-            raise IndexError(f"设备序号 {device_index} 越界，当前可用的 AMD 设备共 {len(devices)} 个。")
+            names = ", ".join(f"[{i}]" for i in range(len(devices)))
+            raise IndexError(
+                f"device_index {device_index} out of range; {len(devices)} AMD device(s): {names}."
+            )
         self._platform, self._device = devices[device_index]
 
         err = ctypes.c_int32(0)
         device_list = (ctypes.c_void_p * 1)(ctypes.c_void_p(self._device))
-        self._context = rt.cl.clCreateContext(None, 1, device_list, None, None, ctypes.byref(err))
-        rt.F_检查(err.value, "clCreateContext")
-        self._queue = rt.cl.clCreateCommandQueue(self._context, self._device, 0, ctypes.byref(err))
-        rt.F_检查(err.value, "clCreateCommandQueue")
-        self._info = self._collect_info(self._platform, self._device)
-        self._ready = True
+        context = rt.cl.clCreateContext(None, 1, device_list, None, None, ctypes.byref(err))
+        self._context = int(context) if context else 0
+        try:
+            rt.check(err.value, "clCreateContext", rt.DeviceUnavailableError)
+            queue = rt.cl.clCreateCommandQueue(self._context, self._device, 0, ctypes.byref(err))
+            self._queue = int(queue) if queue else 0
+            rt.check(err.value, "clCreateCommandQueue", rt.DeviceUnavailableError)
+            self._info = self._collect_info(self._platform, self._device)
+            self._ready = True
+        except BaseException:
+            # Reverse order: queue before context, then reset all state.
+            self._release_handles()
+            self._reset()
+            raise
         return self
+
+    def _release_handles(self) -> None:
+        """Release queue then context, clearing each handle as it goes."""
+        queue = self._queue
+        context = self._context
+        self._queue = 0
+        self._context = 0
+        try:
+            if queue:
+                rt.check(rt.cl.clReleaseCommandQueue(queue), "clReleaseCommandQueue")
+        finally:
+            if context:
+                rt.check(rt.cl.clReleaseContext(context), "clReleaseContext")
+
+    def _reset(self) -> None:
+        """Zero every handle and restore the empty snapshot."""
+        self._platform = 0
+        self._device = 0
+        self._context = 0
+        self._queue = 0
+        self._info = GpuInfo()
+        self._ready = False
+        self._resources.clear()
+
+    def _require_ready(self) -> None:
+        """Guard shared by all operational methods; handle accessors skip it."""
+        if not self._ready:
+            raise rt.DeviceUnavailableError(rt.CL_SUCCESS, "device is not ready: call init() first.")
 
     @staticmethod
     def _enumerate_platforms() -> list[int]:
         count = ctypes.c_uint32(0)
-        rt.F_检查(rt.cl.clGetPlatformIDs(0, None, ctypes.byref(count)), "clGetPlatformIDs")
+        rt.check(rt.cl.clGetPlatformIDs(0, None, ctypes.byref(count)), "clGetPlatformIDs")
         if count.value == 0:
             return []
         array = (ctypes.c_void_p * count.value)()
-        rt.F_检查(rt.cl.clGetPlatformIDs(count.value, array, None), "clGetPlatformIDs")
+        rt.check(rt.cl.clGetPlatformIDs(count.value, array, None), "clGetPlatformIDs")
         return [int(array[i]) for i in range(count.value)]
 
     @staticmethod
     def _enumerate_devices(platform: int) -> list[int]:
         count = ctypes.c_uint32(0)
         code = rt.cl.clGetDeviceIDs(platform, rt.CL_DEVICE_TYPE_GPU, 0, None, ctypes.byref(count))
-        if code != rt.CL_SUCCESS or count.value == 0:
+        if code == rt.CL_DEVICE_NOT_FOUND or (code == rt.CL_SUCCESS and count.value == 0):
             return []
+        rt.check(code, "clGetDeviceIDs")
         array = (ctypes.c_void_p * count.value)()
-        rt.F_检查(rt.cl.clGetDeviceIDs(platform, rt.CL_DEVICE_TYPE_GPU, count.value, array, None),
-                  "clGetDeviceIDs")
+        rt.check(rt.cl.clGetDeviceIDs(platform, rt.CL_DEVICE_TYPE_GPU, count.value, array, None),
+                 "clGetDeviceIDs")
         return [int(array[i]) for i in range(count.value)]
 
     @staticmethod
-    def F_列出设备() -> list[tuple[str, str]]:
-        """列出 AMD 平台下的显卡名称，方便多卡时挑序号。"""
-        rt.F_加载运行库()
-        result = []
+    def list_devices() -> list[tuple[str, str]]:
+        """List AMD GPU names for selecting a device index."""
+        rt.load_runtime()
+        result: list[tuple[str, str]] = []
         for platform in GpuContext._enumerate_platforms():
             if not _is_amd_platform(platform):
                 continue
@@ -288,34 +395,33 @@ class GpuContext:
     @staticmethod
     def _collect_info(platform: int, device: int) -> GpuInfo:
         info = GpuInfo()
-        info.平台名 = _query_string(platform, rt.CL_PLATFORM_NAME, rt.cl.clGetPlatformInfo)
-        info.平台厂商 = _query_string(platform, rt.CL_PLATFORM_VENDOR, rt.cl.clGetPlatformInfo)
-        info.平台版本 = _query_string(platform, rt.CL_PLATFORM_VERSION, rt.cl.clGetPlatformInfo)
-        info.设备名 = _query_string(device, rt.CL_DEVICE_NAME, rt.cl.clGetDeviceInfo)
-        info.设备厂商 = _query_string(device, rt.CL_DEVICE_VENDOR, rt.cl.clGetDeviceInfo)
-        info.设备版本 = _query_string(device, rt.CL_DEVICE_VERSION, rt.cl.clGetDeviceInfo)
-        info.驱动版本 = _query_string(device, rt.CL_DEVICE_DRIVER_VERSION, rt.cl.clGetDeviceInfo)
-        info.OpenCL_C版本 = _query_string(device, rt.CL_DEVICE_OPENCL_C_VERSION, rt.cl.clGetDeviceInfo)
-        info.扩展列表 = _query_string(device, rt.CL_DEVICE_EXTENSIONS, rt.cl.clGetDeviceInfo)
-        info.计算单元数 = _query_uint(device, rt.CL_DEVICE_MAX_COMPUTE_UNITS, rt.cl.clGetDeviceInfo)
-        info.最高频率 = _query_uint(device, rt.CL_DEVICE_MAX_CLOCK_FREQUENCY, rt.cl.clGetDeviceInfo)
-        info.最大工作组 = _query_size(device, rt.CL_DEVICE_MAX_WORK_GROUP_SIZE, rt.cl.clGetDeviceInfo)
-        info.全局内存 = _query_ulong(device, rt.CL_DEVICE_GLOBAL_MEM_SIZE, rt.cl.clGetDeviceInfo)
-        info.本地内存 = _query_ulong(device, rt.CL_DEVICE_LOCAL_MEM_SIZE, rt.cl.clGetDeviceInfo)
-        info.最大分配 = _query_ulong(device, rt.CL_DEVICE_MAX_MEM_ALLOC_SIZE, rt.cl.clGetDeviceInfo)
-        info.共享内存 = _query_uint(device, rt.CL_DEVICE_HOST_UNIFIED_MEMORY,
-                                    rt.cl.clGetDeviceInfo) != 0
-        info.支持双精度 = _query_ulong(device, rt.CL_DEVICE_DOUBLE_FP_CONFIG, rt.cl.clGetDeviceInfo) != 0
+        info.platform_name = _query_string(platform, rt.CL_PLATFORM_NAME, rt.cl.clGetPlatformInfo)
+        info.platform_vendor = _query_string(platform, rt.CL_PLATFORM_VENDOR, rt.cl.clGetPlatformInfo)
+        info.platform_version = _query_string(platform, rt.CL_PLATFORM_VERSION, rt.cl.clGetPlatformInfo)
+        info.device_name = _query_string(device, rt.CL_DEVICE_NAME, rt.cl.clGetDeviceInfo)
+        info.device_vendor = _query_string(device, rt.CL_DEVICE_VENDOR, rt.cl.clGetDeviceInfo)
+        info.device_version = _query_string(device, rt.CL_DEVICE_VERSION, rt.cl.clGetDeviceInfo)
+        info.driver_version = _query_string(device, rt.CL_DEVICE_DRIVER_VERSION, rt.cl.clGetDeviceInfo)
+        info.opencl_c_version = _query_string(device, rt.CL_DEVICE_OPENCL_C_VERSION, rt.cl.clGetDeviceInfo)
+        info.extensions = _query_string(device, rt.CL_DEVICE_EXTENSIONS, rt.cl.clGetDeviceInfo)
+        info.compute_units = _query_uint(device, rt.CL_DEVICE_MAX_COMPUTE_UNITS, rt.cl.clGetDeviceInfo)
+        info.max_clock = _query_uint(device, rt.CL_DEVICE_MAX_CLOCK_FREQUENCY, rt.cl.clGetDeviceInfo)
+        info.max_work_group = _query_size(device, rt.CL_DEVICE_MAX_WORK_GROUP_SIZE, rt.cl.clGetDeviceInfo)
+        info.global_memory = _query_ulong(device, rt.CL_DEVICE_GLOBAL_MEM_SIZE, rt.cl.clGetDeviceInfo)
+        info.local_memory = _query_ulong(device, rt.CL_DEVICE_LOCAL_MEM_SIZE, rt.cl.clGetDeviceInfo)
+        info.max_allocation = _query_ulong(device, rt.CL_DEVICE_MAX_MEM_ALLOC_SIZE, rt.cl.clGetDeviceInfo)
+        info.unified_memory = _query_uint(device, rt.CL_DEVICE_HOST_UNIFIED_MEMORY,
+                                          rt.cl.clGetDeviceInfo) != 0
+        info.fp64 = _query_ulong(device, rt.CL_DEVICE_DOUBLE_FP_CONFIG, rt.cl.clGetDeviceInfo) != 0
         return info
 
-    def F_信息(self) -> GpuInfo:
-        """设备信息快照，F_初始化 之前是空对象。"""
+    def info(self) -> GpuInfo:
+        """Device snapshot; empty before init or after a rolled-back init."""
         return self._info
 
-    # ---- 程序与内核 ----
-
-    def F_编译(self, source: str, options: str = "") -> GpuProgram:
-        """编译 OpenCL C 源码，失败时抛编译错误并带上驱动编译日志。"""
+    def build(self, source: str, options: str = "") -> GpuProgram:
+        """Build OpenCL C source, raising BuildError with the driver log on failure."""
+        self._require_ready()
         raw = source.encode("utf-8")
         count = ctypes.c_uint32(1)
         strings = (ctypes.c_char_p * 1)(raw)
@@ -323,189 +429,342 @@ class GpuContext:
         err = ctypes.c_int32(0)
         program = rt.cl.clCreateProgramWithSource(self._context, count.value, strings, lengths,
                                                   ctypes.byref(err))
-        rt.F_检查(err.value, "clCreateProgramWithSource")
+        rt.check(err.value, "clCreateProgramWithSource")
+        if not program:
+            raise rt.GpuError(rt.CL_SUCCESS, "clCreateProgramWithSource returned a null program")
         devices = (ctypes.c_void_p * 1)(ctypes.c_void_p(self._device))
         code = rt.cl.clBuildProgram(program, 1, devices, options.encode("utf-8") or None, None, None)
         if code != rt.CL_SUCCESS:
             log = self._build_log(program)
             rt.cl.clReleaseProgram(program)
-            raise rt.编译错误(code, "OpenCL 内核编译失败", log)
+            raise rt.BuildError(code, "OpenCL kernel build failed", log)
         return GpuProgram(program, self)
 
     def _build_log(self, program: int) -> str:
-        """取驱动的编译日志，编译失败时最有价值的信息就在这里面。"""
+        """Fetch the driver build log, the most useful detail on a failed build."""
         size = ctypes.c_size_t(0)
         code = rt.cl.clGetProgramBuildInfo(program, self._device, rt.CL_PROGRAM_BUILD_LOG, 0, None,
                                            ctypes.byref(size))
         if code != rt.CL_SUCCESS or size.value == 0:
-            return "(驱动没有返回编译日志)"
+            return "(driver returned no build log)"
         buffer = ctypes.create_string_buffer(size.value)
         rt.cl.clGetProgramBuildInfo(program, self._device, rt.CL_PROGRAM_BUILD_LOG, size.value, buffer,
                                     ctypes.byref(size))
         return buffer.raw[: size.value].rstrip(b"\x00").decode("utf-8", errors="replace")
 
-    def F_取内核(self, program: GpuProgram, name: str) -> GpuKernel:
-        """按函数名取出内核，名字写错时抛出带名字的异常。"""
+    def get_kernel(self, program: GpuProgram, name: str) -> GpuKernel:
+        """Fetch a kernel by name; a bad name is included in the error."""
+        self._require_ready()
+        program._require_open("get kernel")
         err = ctypes.c_int32(0)
-        handle = rt.cl.clCreateKernel(program.F_句柄(), name.encode("utf-8"), ctypes.byref(err))
+        handle = rt.cl.clCreateKernel(program.handle(), name.encode("utf-8"), ctypes.byref(err))
         if err.value != rt.CL_SUCCESS:
-            raise rt.显卡错误(err.value, f"创建内核 {name}")
+            raise rt.GpuError(err.value, f"create kernel {name}")
+        if not handle:
+            raise rt.GpuError(rt.CL_SUCCESS, f"create kernel {name}: driver returned a null handle")
         return GpuKernel(handle, self)
 
-    # ---- 显存与拷贝 ----
-
-    def F_分配显存(self, size: int, flags: int = rt.CL_MEM_READ_WRITE) -> GpuBuffer:
-        """分配显存，失败时抛异常；返回对象负责释放。"""
+    def alloc_buffer(self, size: int, flags: int = rt.CL_MEM_READ_WRITE) -> GpuBuffer:
+        """Allocate device memory; the returned object owns its release."""
+        self._require_ready()
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise rt.ArgumentError(f"buffer size must be an int, got {type(size).__name__}.")
+        if size < 0:
+            raise rt.ArgumentError(f"buffer size must be non-negative, got {size}.")
         err = ctypes.c_int32(0)
         mem = rt.cl.clCreateBuffer(self._context, flags, size, None, ctypes.byref(err))
-        rt.F_检查(err.value, f"分配 {F_格式化字节(size)} 显存")
+        rt.check(err.value, f"allocate {format_bytes(size)} of device memory")
+        if not mem:
+            raise rt.GpuError(rt.CL_SUCCESS, "clCreateBuffer returned a null memory object")
         return GpuBuffer(mem, size, self)
 
-    def F_上传(self, buf: GpuBuffer, data, size: int | None = None) -> None:
-        """阻塞式上传，接受 bytes、bytearray、memoryview 以及支持缓冲区协议的数组。"""
-        buf._require_open("写入缓冲区")
-        view = memoryview(data)
+    def upload(self, buf: GpuBuffer, data, size: int | None = None, offset: int = 0) -> None:
+        """Blocking upload from any object supporting the buffer protocol."""
+        self._require_ready()
+        _check_object(buf, "write buffer")
+        try:
+            view = memoryview(data)
+        except TypeError as exc:
+            raise TypeError(
+                f"upload data must support the buffer protocol, got {type(data).__name__}."
+            ) from exc
         if view.itemsize != 1:
             view = view.cast("B")
         raw = view.tobytes()
         if size is None:
             size = len(raw)
-        if size > buf.F_字节数():
-            raise ValueError(f"写入 {size} 字节超过缓冲区大小 {buf.F_字节数()} 字节。")
-        rt.F_检查(rt.cl.clEnqueueWriteBuffer(self._queue, buf.F_句柄(), rt.CL_TRUE, 0, size,
-                                             ctypes.c_char_p(raw), 0, None, None), "上传数据")
+        _check_range(buf, offset, size, "write buffer")
+        if size == 0:
+            return
+        rt.check(rt.cl.clEnqueueWriteBuffer(self._queue, buf.handle(), rt.CL_TRUE, offset, size,
+                                            ctypes.c_char_p(raw), 0, None, None), "upload data")
 
-    def F_下载(self, buf: GpuBuffer, size: int | None = None) -> bytes:
-        """阻塞式下载，返回字节串；不传长度时读满整个缓冲区。"""
-        buf._require_open("读取缓冲区")
+    def download(self, buf: GpuBuffer, size: int | None = None, offset: int = 0) -> bytes:
+        """Blocking download; without a size, read from offset to the end."""
+        self._require_ready()
+        _check_object(buf, "read buffer")
         if size is None:
-            size = buf.F_字节数()
-        if size > buf.F_字节数():
-            raise ValueError(f"读取 {size} 字节超过缓冲区大小 {buf.F_字节数()} 字节。")
+            size = buf.nbytes() - offset
+        _check_range(buf, offset, size, "read buffer")
+        if size == 0:
+            return b""
         out = ctypes.create_string_buffer(size)
-        rt.F_检查(rt.cl.clEnqueueReadBuffer(self._queue, buf.F_句柄(), rt.CL_TRUE, 0, size, out, 0,
-                                            None, None), "下载数据")
+        rt.check(rt.cl.clEnqueueReadBuffer(self._queue, buf.handle(), rt.CL_TRUE, offset, size, out, 0,
+                                           None, None), "download data")
         return out.raw[:size]
 
-    # ---- 参数与启动 ----
+    def copy_buffer(self, src: GpuBuffer, dst: GpuBuffer, nbytes: int,
+                    src_offset: int = 0, dst_offset: int = 0) -> None:
+        """Blocking device-to-device copy; both ranges are checked independently."""
+        self._require_ready()
+        _check_object(src, "copy source")
+        _check_object(dst, "copy target")
+        _check_range(src, src_offset, nbytes, "copy source")
+        _check_range(dst, dst_offset, nbytes, "copy target")
+        if nbytes == 0:
+            return
+        # OpenCL order is (src_offset, dst_offset, cb); the three size_t args are not interchangeable.
+        rt.check(rt.cl.clEnqueueCopyBuffer(self._queue, src.handle(), dst.handle(),
+                                           src_offset, dst_offset, nbytes, 0, None, None), "copy buffer")
+        rt.check(rt.cl.clFinish(self._queue), "clFinish (copy)")
 
-    def F_设置参数(self, kernel: GpuKernel, index: int, value) -> None:
-        """设置内核参数：缓冲区、整数、浮点三种类型按 Python 类型自动选择编码。"""
-        total = kernel.F_参数个数()
+    def fill_buffer(self, buf: GpuBuffer, pattern: int, nbytes: int | None = None,
+                    offset: int = 0) -> None:
+        """Fill a range with a 4-byte unsigned pattern, blocking."""
+        self._require_ready()
+        _check_object(buf, "fill buffer")
+        if isinstance(pattern, bool) or not isinstance(pattern, int):
+            raise rt.ArgumentError(f"fill pattern must be an int, got {type(pattern).__name__}.")
+        if not 0 <= pattern <= 0xFFFFFFFF:
+            raise rt.ArgumentError(f"fill pattern {pattern} is outside the 32-bit unsigned range.")
+        if nbytes is None:
+            nbytes = buf.nbytes() - offset
+        _check_range(buf, offset, nbytes, "fill buffer")
+        if nbytes == 0:
+            return
+        pattern = ctypes.c_uint32(pattern)
+        rt.check(rt.cl.clEnqueueFillBuffer(self._queue, buf.handle(), ctypes.byref(pattern), 4,
+                                           offset, nbytes, 0, None, None), "fill buffer")
+
+    def _check_arg_index(self, kernel: GpuKernel, index: int) -> None:
+        """Check argument index against the count cached when the kernel was built."""
+        kernel._require_open("set kernel argument")
+        if isinstance(index, bool) or not isinstance(index, int):
+            raise rt.ArgumentError(f"argument index must be an int, got {type(index).__name__}.")
+        total = kernel.arg_count()
         if not 0 <= index < total:
-            raise IndexError(f"参数序号 {index} 越界，该内核只声明了 {total} 个参数。")
+            raise IndexError(f"argument index {index} out of range; kernel declares {total} argument(s).")
+
+    def set_arg(self, kernel: GpuKernel, index: int, value) -> None:
+        """Set a buffer, int or float argument, encoded by Python type."""
+        self._require_ready()
+        self._check_arg_index(kernel, index)
         if isinstance(value, GpuBuffer):
-            value._require_open("设置内核参数")
-            payload = ctypes.c_void_p(value.F_句柄())
+            value._require_open("set kernel argument")
+            payload = ctypes.c_void_p(value.handle())
         elif isinstance(value, bool):
-            raise TypeError("布尔值不直接映射到内核参数，请显式用 int 或 float。")
+            raise TypeError("bool does not map to a kernel argument; use int or float explicitly.")
         elif isinstance(value, int):
             if 0 <= value < (1 << 32):
                 payload = ctypes.c_uint32(value)
             elif -(1 << 31) <= value < 0:
                 payload = ctypes.c_int32(value)
             else:
-                raise OverflowError(f"整数 {value} 超出 32 位范围，内核参数只支持 32 位。")
+                raise OverflowError(f"integer {value} is outside the 32-bit range.")
         elif isinstance(value, float):
             payload = ctypes.c_float(value)
         else:
-            raise TypeError(f"不支持的参数类型 {type(value).__name__}，只接受 GpuBuffer、int、float。")
-        rt.F_检查(rt.cl.clSetKernelArg(kernel.F_句柄(), index, ctypes.sizeof(payload),
-                                       ctypes.byref(payload)), f"设置参数 {index}")
+            raise TypeError(
+                f"unsupported argument type {type(value).__name__}; expected GpuBuffer, int or float."
+            )
+        rt.check(rt.cl.clSetKernelArg(kernel.handle(), index, ctypes.sizeof(payload),
+                                      ctypes.byref(payload)), f"set argument {index}")
 
-    def F_设置本地内存(self, kernel: GpuKernel, index: int, size: int) -> None:
-        """为 __local 参数指定字节数，驱动会按这个大小分配工作组私有内存。
+    def set_local_arg(self, kernel: GpuKernel, index: int, size: int) -> None:
+        """Give the byte size of a ``__local`` argument; the driver allocates it.
 
-        本地内存参数的传法是"只给大小、不给地址"，所以单独开一个入口，
-        避免调用方误把大小当成一个整数参数传进去。
+        Local arguments pass a size instead of an address, so they need their own method.
         """
-        total = kernel.F_参数个数()
-        if not 0 <= index < total:
-            raise IndexError(f"参数序号 {index} 越界，该内核只声明了 {total} 个参数。")
+        self._require_ready()
+        self._check_arg_index(kernel, index)
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise rt.ArgumentError(f"local argument size must be an int, got {type(size).__name__}.")
         if size <= 0:
-            raise ValueError("本地内存大小必须大于 0 字节。")
-        rt.F_检查(rt.cl.clSetKernelArg(kernel.F_句柄(), index, size, None), f"设置本地内存参数 {index}")
+            raise ValueError("local argument size must be greater than zero.")
+        rt.check(rt.cl.clSetKernelArg(kernel.handle(), index, size, None),
+                 f"set local argument {index}")
 
-    def F_启动(self, kernel: GpuKernel, global_size: int, local_size: int | None = None) -> None:
-        """一维启动，global 自动向上取整到 local 的整数倍。"""
+    def set_arg_wide(self, kernel: GpuKernel, index: int, value, kind: str) -> None:
+        """Encode an int64, uint64 or double argument as eight native-order bytes."""
+        self._require_ready()
+        self._check_arg_index(kernel, index)
+        if kind == "int64":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError("int64 accepts integers only (not bool).")
+            if not -(1 << 63) <= value < (1 << 63):
+                raise OverflowError(f"integer {value} is outside the int64 range.")
+            payload = ctypes.c_int64(value)
+        elif kind == "uint64":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError("uint64 accepts non-negative integers only (not bool).")
+            if not 0 <= value < (1 << 64):
+                raise OverflowError(f"integer {value} is outside the uint64 range.")
+            payload = ctypes.c_uint64(value)
+        elif kind == "double":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise TypeError("double accepts float or int (not bool).")
+            payload = ctypes.c_double(float(value))
+        else:
+            raise rt.ArgumentError(
+                f"unsupported wide argument type {kind!r}; expected int64, uint64 or double."
+            )
+        rt.check(rt.cl.clSetKernelArg(kernel.handle(), index, ctypes.sizeof(payload),
+                                      ctypes.byref(payload)), f"set wide argument {index}")
+
+    def launch(self, kernel: GpuKernel, global_size: int, local_size: int | None = None) -> None:
+        """One-dimensional launch; global size is rounded up to a multiple of local."""
+        self._require_ready()
+        kernel._require_open("launch kernel")
+        _require_int("global_size", global_size)
         if global_size <= 0:
-            raise ValueError("global_size 必须大于 0。")
+            raise ValueError("global_size must be greater than zero.")
         if local_size is None:
-            local_size = min(256, max(1, self._info.最大工作组))
+            local_size = min(256, max(1, self._info.max_work_group))
+        _require_int("local_size", local_size)
         if local_size <= 0:
-            raise ValueError("local_size 必须大于 0。")
-        if self._info.最大工作组 and local_size > self._info.最大工作组:
-            raise ValueError(f"local_size {local_size} 超过设备上限 {self._info.最大工作组}。")
+            raise ValueError("local_size must be greater than zero.")
+        if self._info.max_work_group and local_size > self._info.max_work_group:
+            raise ValueError(
+                f"local_size {local_size} exceeds the device limit {self._info.max_work_group}."
+            )
         rounded = ((global_size + local_size - 1) // local_size) * local_size
         global_ptr = (ctypes.c_size_t * 1)(rounded)
         local_ptr = (ctypes.c_size_t * 1)(local_size)
-        rt.F_检查(rt.cl.clEnqueueNDRangeKernel(self._queue, kernel.F_句柄(), 1, None, global_ptr,
-                                               local_ptr, 0, None, None), "启动内核")
+        rt.check(rt.cl.clEnqueueNDRangeKernel(self._queue, kernel.handle(), 1, None, global_ptr,
+                                              local_ptr, 0, None, None), "launch kernel")
 
-    def F_启动二维(self, kernel: GpuKernel, gx: int, gy: int, lx: int, ly: int) -> None:
-        """二维启动，两个维度都必须能被对应的 local 整除，接口会先检查。"""
+    def launch_2d(self, kernel: GpuKernel, gx: int, gy: int, lx: int, ly: int) -> None:
+        """Two-dimensional launch; each global dimension must divide by its local one."""
+        self._require_ready()
+        kernel._require_open("launch 2D kernel")
+        for name, value in (("gx", gx), ("gy", gy), ("lx", lx), ("ly", ly)):
+            _require_int(name, value)
         if gx <= 0 or gy <= 0 or lx <= 0 or ly <= 0:
-            raise ValueError("二维启动的尺寸都必须大于 0。")
+            raise ValueError("2D launch dimensions must all be greater than zero.")
         if gx % lx != 0 or gy % ly != 0:
-            raise ValueError(f"global ({gx}, {gy}) 必须是 local ({lx}, {ly}) 的整数倍。")
-        if self._info.最大工作组 and lx * ly > self._info.最大工作组:
-            raise ValueError(f"工作组大小 {lx * ly} 超过设备上限 {self._info.最大工作组}。")
+            raise ValueError(f"global ({gx}, {gy}) must be a multiple of local ({lx}, {ly}).")
+        if self._info.max_work_group and lx * ly > self._info.max_work_group:
+            raise ValueError(f"work group {lx * ly} exceeds the device limit {self._info.max_work_group}.")
         offsets = (ctypes.c_size_t * 2)(0, 0)
         globals_ = (ctypes.c_size_t * 2)(gx, gy)
         locals_ = (ctypes.c_size_t * 2)(lx, ly)
-        rt.F_检查(rt.cl.clEnqueueNDRangeKernel(self._queue, kernel.F_句柄(), 2, offsets, globals_,
-                                               locals_, 0, None, None), "启动二维内核")
+        rt.check(rt.cl.clEnqueueNDRangeKernel(self._queue, kernel.handle(), 2, offsets, globals_,
+                                              locals_, 0, None, None), "launch 2D kernel")
 
-    def F_工作组上限(self, kernel: GpuKernel) -> int:
-        """查该内核在本设备的本地工作组上限。"""
+    def launch_3d(self, kernel: GpuKernel, gx: int, gy: int, gz: int,
+                  lx: int, ly: int, lz: int) -> None:
+        """Three-dimensional launch; divide evenly and keep the group within the device limit."""
+        self._require_ready()
+        kernel._require_open("launch 3D kernel")
+        dims = {"gx": gx, "gy": gy, "gz": gz, "lx": lx, "ly": ly, "lz": lz}
+        for name, value in dims.items():
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise rt.ArgumentError(f"3D dimension {name} must be an int, got {type(value).__name__}.")
+            if value <= 0:
+                raise rt.ArgumentError(f"3D dimension {name} must be greater than zero, got {value}.")
+        if gx % lx != 0 or gy % ly != 0 or gz % lz != 0:
+            raise rt.ArgumentError(
+                f"global ({gx}, {gy}, {gz}) must be a multiple of local ({lx}, {ly}, {lz})."
+            )
+        workgroup = lx * ly * lz
+        if self._info.max_work_group and workgroup > self._info.max_work_group:
+            raise rt.ArgumentError(
+                f"3D work group {workgroup} exceeds the device limit {self._info.max_work_group}."
+            )
+        offsets = (ctypes.c_size_t * 3)(0, 0, 0)
+        globals_ = (ctypes.c_size_t * 3)(gx, gy, gz)
+        locals_ = (ctypes.c_size_t * 3)(lx, ly, lz)
+        rt.check(rt.cl.clEnqueueNDRangeKernel(self._queue, kernel.handle(), 3, offsets, globals_,
+                                              locals_, 0, None, None), "launch 3D kernel")
+
+    def work_group_limit(self, kernel: GpuKernel) -> int:
+        """Query this kernel's local work-group limit on the current device."""
+        self._require_ready()
+        kernel._require_open("query work group limit")
         value = ctypes.c_size_t(0)
-        rt.F_检查(rt.cl.clGetKernelWorkGroupInfo(kernel.F_句柄(), self._device,
-                                                 rt.CL_KERNEL_WORK_GROUP_SIZE,
-                                                 ctypes.sizeof(value), ctypes.byref(value),
-                                                 None), "查询工作组上限")
+        rt.check(rt.cl.clGetKernelWorkGroupInfo(kernel.handle(), self._device,
+                                                rt.CL_KERNEL_WORK_GROUP_SIZE,
+                                                ctypes.sizeof(value), ctypes.byref(value),
+                                                None), "query work group limit")
         return int(value.value)
 
-    def F_同步(self) -> None:
-        """等待队列里已入队的任务全部完成。"""
-        rt.F_检查(rt.cl.clFinish(self._queue), "clFinish")
+    def synchronize(self) -> None:
+        """Wait for everything currently enqueued to finish."""
+        self._require_ready()
+        rt.check(rt.cl.clFinish(self._queue), "clFinish")
 
-    # ---- 原生句柄与生命周期 ----
+    def time_it(self, task, *args, **kwargs) -> float:
+        """Run ``task``, synchronize, and return elapsed milliseconds.
 
-    def F_队列(self) -> int:
-        """原生 cl_command_queue 句柄。"""
+        If the task raises and clFinish also fails, the task's original exception
+        wins and the sync error is attached as ``__cause__``.
+        """
+        self._require_ready()
+        t0 = time.perf_counter()
+        try:
+            task(*args, **kwargs)
+        except BaseException as original:
+            t1 = time.perf_counter()
+            try:
+                rt.check(rt.cl.clFinish(self._queue), "clFinish (time_it)")
+            except BaseException as sync_error:
+                raise original from sync_error
+            raise
+        t1 = time.perf_counter()
+        rt.check(rt.cl.clFinish(self._queue), "clFinish (time_it)")
+        return (t1 - t0) * 1000.0
+
+    def queue(self) -> int:
+        """Raw cl_command_queue handle; returns 0 after release without a readiness check."""
         return self._queue
 
-    def F_设备(self) -> int:
-        """原生 cl_device_id 句柄。"""
+    def device(self) -> int:
+        """Raw cl_device_id handle; returns 0 after release."""
         return self._device
 
-    def F_上下文(self) -> int:
-        """原生 cl_context 句柄。"""
+    def context(self) -> int:
+        """Raw cl_context handle; returns 0 after release."""
         return self._context
 
-    def F_释放(self) -> None:
-        """释放队列与上下文，重复调用无副作用。"""
-        if self._queue:
-            rt.cl.clReleaseCommandQueue(self._queue)
-            self._queue = 0
-        if self._context:
-            rt.cl.clReleaseContext(self._context)
-            self._context = 0
-        self._ready = False
+    def release(self) -> None:
+        """Release owned resources, queue and context; repeated calls are harmless."""
+        first_error = None
+        for resource in list(self._resources):
+            try:
+                resource.release()
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        try:
+            self._release_handles()
+        finally:
+            self._reset()
+        if first_error is not None:
+            raise first_error
 
     def __enter__(self) -> "GpuContext":
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
-        self.F_释放()
+        self.release()
 
     def __del__(self) -> None:
         try:
-            self.F_释放()
+            self.release()
         except Exception:
             pass
 
     def __repr__(self) -> str:
         if not self._ready:
-            return "GpuContext(未初始化)"
-        return f"GpuContext({self._info.设备名}, {self._info.计算单元数} CUs)"
+            return "GpuContext(uninitialized)"
+        return f"GpuContext({self._info.device_name}, {self._info.compute_units} CUs)"

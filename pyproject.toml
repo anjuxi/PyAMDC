@@ -29,10 +29,18 @@ classifiers = [
     "Topic :: System :: Hardware",
 ]
 
+[project.optional-dependencies]
+dev = [
+    "build>=1.0",
+    "twine>=5.0",
+]
+
 [project.urls]
 Homepage = "https://github.com/anjuxi/PyAMDC"
 Repository = "https://github.com/anjuxi/PyAMDC"
-Documentation = "https://github.com/anjuxi/PyAMDC/blob/main/PyAMDC_tutorial.md"
+Documentation = "https://github.com/anjuxi/PyAMDC/blob/main/tutorial.md"
+Changelog = "https://github.com/anjuxi/PyAMDC/releases"
+Issues = "https://github.com/anjuxi/PyAMDC/issues"
 
 [tool.setuptools]
 packages = ["pyamdc"]
