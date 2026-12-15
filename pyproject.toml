@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyamdc"
-version = "0.1.1"
+version = "0.2.0"
 description = "用标准库 ctypes 直接调用 AMD 显卡的 OpenCL 运行时，无需 pyopencl、numpy 或厂商 SDK。"
 readme = { file = "readme.md", content-type = "text/markdown" }
 requires-python = ">=3.9"
